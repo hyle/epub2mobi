@@ -38,7 +38,7 @@ python3 epub2mobi.py my_book.epub -o converted.mobi
 python3 epub2mobi.py my_book.epub --deploy
 ```
 
-Automatic deployment copies only when exactly one Kindle matches. If no Kindle matches, conversion succeeds with a warning. Multiple matches produce an error before copying, and the local MOBI remains available for manual transfer. Duplicate paths and symlink aliases count as one match.
+Automatic deployment copies only when exactly one Kindle matches. On Windows, the drive must contain both `documents` and `system` directories. On macOS and Linux, a mount named exactly `Kindle` (case-insensitive) also qualifies with just `documents`. If no Kindle matches, conversion succeeds with a warning. Multiple matches produce an error before copying, and the local MOBI remains available for manual transfer. Duplicate paths and symlink aliases count as one match.
 
 **See which resources were omitted and why** with `--report-omissions`.
 
@@ -88,6 +88,8 @@ The first nonempty Dublin Core title is used. Creator order is preserved, with n
 
 The first nonempty language sets the MOBI locale. Recognized regions are retained; unmapped variants fall back to the primary language with a warning. Missing or unknown languages use a neutral locale, with a warning for unknown values.
 
+The converter uses the package’s designated identifier or the first nonempty Dublin Core identifier. If both are missing, it derives a stable identifier from the sorted ZIP member names, uncompressed sizes, and checksums. Renaming the EPUB or changing its compression preserves that identifier.
+
 The MOBI header declares Windows-1252. Body characters outside that encoding use numeric character references; title and author metadata replace unrepresentable characters with `?` and produce a warning. Logical TOC labels are stored separately as UTF-8, declared as codepage `65001` in the navigation index. Generated HTML omits a redundant charset declaration so readers can reserialize decoded text without retaining a conflicting encoding hint.
 
 ## Supported formatting
@@ -121,6 +123,8 @@ Relative links and media honor the first XHTML `base` with an `href`, including 
 Relative references under opaque or unsupported base schemes are skipped instead of being interpreted as archive-local paths. Absolute `http`, `https`, and `mailto` links remain available. Flattened sections, definition lists, and complex tables use supported block elements to retain visible boundaries. Alignment and indentation also apply to direct body text and inline-only body content.
 
 Duplicate manifest IDs and declarations resolving to the same local resource path are rejected; queries and fragments do not distinguish local resources. Shared fallback targets and repeated spine references are supported. ZIP member names are checked without repairing paths: controls, absolute paths, backslashes, empty or dot segments, exact duplicates, and file/directory conflicts are rejected. Names differing only by case or Unicode canonical normalization produce one warning per archive; exact names remain distinct for lookup.
+
+Fragment links, navigation entries, and reading starts target the first visible matching `id`. A legacy `<a name="…">` supplies the destination only when a matching ID is absent.
 
 Fallback relationships are checked only when needed to select spine content. Broken unused chains do not block conversion, and readable local XHTML is accepted even if its unused fallback is broken. Missing targets or cycles stop conversion when encountered while selecting a chapter.
 
