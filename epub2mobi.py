@@ -6,6 +6,7 @@ EPUB -> MOBI converter (Legacy Kindle Target)
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html as htmlmod
 import logging
 import locale
@@ -720,11 +721,18 @@ def _visible_text(root: ET.Element, block_separators: bool = False) -> str:
     return text
 
 
-def _fragment_ids(root: ET.Element) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(
-        value for elem in _visible_elements(root)
-        for key, value in elem.attrib.items() if key in {"id", "name"} and value
-    ))
+def _fragment_targets(root: ET.Element) -> dict[str, ET.Element]:
+    """Prefer the first visible ID, falling back to legacy named anchors."""
+    targets: dict[str, ET.Element] = {}
+    for elem in _visible_elements(root):
+        identifier = elem.get("id")
+        if identifier:
+            previous = targets.get(identifier)
+            if previous is None or previous.get("id") != identifier:
+                targets[identifier] = elem
+        if elem.tag == "a" and elem.get("name"):
+            targets.setdefault(elem.attrib["name"], elem)
+    return targets
 
 
 def _extract_title(root: ET.Element) -> Optional[str]:
@@ -784,8 +792,14 @@ def _split_epub_url(url: str) -> urllib.parse.SplitResult:
         raise ConversionError(f"Invalid EPUB URL: {url}") from e
 
 
+def _trim_url(href: str) -> str:
+    # Trim before decoding so encoded filename spaces survive.
+    return href.strip(_URL_TRIM_CHARACTERS).replace("\t", "").replace("\n", "").replace("\r", "")
+
+
 def _resolve_epub_url(base_url: str, href: str) -> urllib.parse.SplitResult:
     """Resolve local URLs without letting urljoin erase traversal above root."""
+    href = _trim_url(href)
     base = _split_epub_url(base_url)
     reference = _split_epub_url(href)
     if (base.scheme and not reference.scheme
@@ -851,6 +865,7 @@ def _reported_media_path(current_path: str, href: Optional[str], fallback: str,
                          base_url: Optional[str] = None) -> str:
     if not href:
         return fallback
+    href = _trim_url(href)
     if href.startswith("data:"):
         return "<data URI>"
     try:
@@ -943,6 +958,26 @@ def _navigation_label(elem: ET.Element) -> str:
     return title if title and missing_alternative else label or title
 
 
+def _toc_title(nav: ET.Element) -> Optional[ET.Element]:
+    """Identify a leading heading only when a populated TOC list follows it."""
+    title = None
+    pending = list(reversed(nav))
+    while pending:
+        elem = pending.pop()
+        if _suppressed_element(elem) or elem.tag == "nav":
+            continue
+        if elem.tag in {"ol", "ul"} and elem.find("li") is not None:
+            return title
+        if elem.tag in {"h1", "h2", "h3", "h4", "h5", "h6", "hgroup"}:
+            if title is None:
+                title = elem
+            continue
+        if elem.tag == "a" and elem.get("href") and title is None:
+            return None
+        pending.extend(reversed(elem))
+    return None
+
+
 def _extract_nav_targets(
     resources: _ResourceReader,
     manifest: dict[str, ManifestItem],
@@ -950,7 +985,7 @@ def _extract_nav_targets(
 ) -> tuple[list[TocTarget], bool, list[ReadingStart]]:
     nav_href = None
     for item in manifest.values():
-        if "nav" in item.properties.split() and item.media_type == "application/xhtml+xml":
+        if "nav" in item.properties.split() and item.media_type.lower() == "application/xhtml+xml":
             nav_href = item.href
             break
     if not nav_href:
@@ -1039,19 +1074,18 @@ def _extract_nav_targets(
         toc_targets.append(TocTarget(path=target_path, fragment=fragment, label=label, parent=parent))
         return index
 
-    # A structured TOC takes its entries from the lists, excluding any title
-    # or other content alongside them. Retain support for older listless TOCs.
-    entry_roots = [child for child in toc_nav if child.tag in {"ol", "ul"}]
-    if not entry_roots:
-        headings = {"h1", "h2", "h3", "h4", "h5", "h6", "hgroup"}
-        entry_roots = [child for child in toc_nav if child.tag not in headings]
-    stack = [(child, None) for child in reversed(entry_roots)]
+    # Older TOCs can interleave standalone links and wrapped lists.
+    title = _toc_title(toc_nav)
+    stack = [(child, None) for child in reversed(toc_nav)]
     while stack:
         elem, parent = stack.pop()
-        if _suppressed_element(elem):
+        if elem is title or _suppressed_element(elem) or elem.tag == "nav":
             continue
         if elem.tag == "a":
-            add_target(elem, parent)
+            # A standalone bookmark is not a broken chapter link. List-item
+            # headings go through add_target below even when href is missing.
+            if elem.get("href") or not (elem.get("id") or elem.get("name")):
+                add_target(elem, parent)
             continue
         # The leading link or grouping span labels this item's nested lists.
         heading = next((child for child in elem if child.tag in {"a", "span"}), None) if elem.tag == "li" else None
@@ -1072,7 +1106,7 @@ def _extract_ncx_toc_targets(
         ncx_href = manifest[toc_id].href
     if not ncx_href:
         for item in manifest.values():
-            if item.media_type == "application/x-dtbncx+xml" or item.href.lower().endswith(".ncx"):
+            if item.media_type.lower() == "application/x-dtbncx+xml" or item.href.lower().endswith(".ncx"):
                 ncx_href = item.href
                 break
     if not ncx_href:
@@ -1323,7 +1357,7 @@ def _read_zip_member(
     # charge, even if the ZIP declaration overstated the extracted size.
     new_total = aggregate_used + (info.file_size if accounted_size is None else accounted_size)
     if new_total > aggregate_budget:
-        raise ConversionError(
+        raise _ResourceLimitError(
             f"EPUB content too large: extracting {member_path} would exceed {aggregate_budget} bytes"
         )
 
@@ -1362,7 +1396,7 @@ def _read_zip_member(
         raise ConversionError(f"{kind} too large: {member_path}")
     actual_total = aggregate_used + len(data)
     if actual_total > aggregate_budget:
-        raise ConversionError(
+        raise _ResourceLimitError(
             f"EPUB content too large: extracting {member_path} would exceed {aggregate_budget} bytes"
         )
     return data, actual_total
@@ -1848,10 +1882,21 @@ def _raster_signature_matches(data: bytes, media_type: str) -> bool:
     return data.startswith(signatures.get(media_type.lower(), ()))
 
 
+def _fallback_identifier(archive: zipfile.ZipFile) -> str:
+    # Repacking or renaming the EPUB should preserve its identity. Use the
+    # validated ZIP directory so unused resources need no additional reads.
+    digest = hashlib.sha256()
+    for info in sorted(archive.infolist(), key=lambda entry: entry.filename):
+        if not info.is_dir():
+            name = info.filename.encode("utf-8")
+            digest.update(struct.pack(">IQI", len(name), info.file_size, info.CRC))
+            digest.update(name)
+    return "epub-" + digest.hexdigest()
+
+
 def _read_package(resources: _ResourceReader) -> _EpubPackage:
     book_title = "Unknown"
     book_author = "Unknown"
-    book_uuid = "000000000000"
     book_language = None
 
     opf_path, base_dir = _find_opf(resources)
@@ -1885,10 +1930,7 @@ def _read_package(resources: _ResourceReader) -> _EpubPackage:
     if titles:
         book_title = titles[0]
     book_author = _metadata_author(metadata)
-    if chosen_uuid:
-        book_uuid = chosen_uuid
-    elif fallback_uuid:
-        book_uuid = fallback_uuid
+    book_uuid = chosen_uuid or fallback_uuid or _fallback_identifier(resources.archive)
 
     manifest_node = _find_xml_child(opf_root, "manifest", OPF_NAMESPACE)
     spine_node = _find_xml_child(opf_root, "spine", OPF_NAMESPACE)
@@ -1991,7 +2033,7 @@ class _ResourceReader:
         accounted = self._member_sizes.get(member)
         aggregate_used = self.bytes_read - (accounted or 0)
         if aggregate_used + (info.file_size if accounted is None else accounted) > MAX_TOTAL_RESOURCE_BYTES:
-            raise ConversionError(
+            raise _ResourceLimitError(
                 f"EPUB content too large: extracting {path} would exceed {MAX_TOTAL_RESOURCE_BYTES} bytes"
             )
         # Reserve both input and output work before opening. Failed reads and
@@ -2434,11 +2476,10 @@ def _prepare_spine(spine_items: list[SpineItem], loader: _StylesheetLoader) -> l
         styles = loader.for_document(item)
         if not _prune_hidden_body(item.body, styles):
             continue
-        body_fragments = tuple(item.body.get(key) for key in ("id", "name")
-                               if item.body.tag == "body" and item.body.get(key))
-        anchors = {fragment: item.anchor for fragment in body_fragments}
-        for fragment_idx, fragment in enumerate(_fragment_ids(item.body), start=1):
-            anchors.setdefault(fragment, f"{item.anchor}_frag_{fragment_idx}")
+        anchors = {}
+        for fragment_idx, (fragment, target) in enumerate(_fragment_targets(item.body).items(), start=1):
+            anchors[fragment] = (item.anchor if target is item.body and target.tag == "body"
+                                 else f"{item.anchor}_frag_{fragment_idx}")
         retained.append(replace(item, fragment_anchors=anchors, styles=styles))
     return retained
 
@@ -2815,12 +2856,10 @@ class MinimalHtmlSanitizer:
             return "right"
         return None
 
-    def _inject_named_anchors(self, attrs, in_link: bool = False) -> None:
-        seen: set[str] = set()
-        for key, value in attrs:
-            if key not in {"id", "name"} or not value or value in seen:
+    def _inject_named_anchors(self, elem: ET.Element, in_link: bool = False) -> None:
+        for value in (elem.get("id"), elem.get("name")):
+            if not value or self._fragment_targets.get(value) is not elem:
                 continue
-            seen.add(value)
             target = self.fragment_anchors.get(value)
             if target and target not in self.emitted_anchors:
                 marker = (f'<span id="{target}"></span>' if in_link else
@@ -2838,11 +2877,10 @@ class MinimalHtmlSanitizer:
         return value
 
     def _rewrite_href_uncached(self, href: str) -> Optional[str]:
-        href = href.replace("\t", "").replace("\n", "").replace("\r", "").strip(_URL_TRIM_CHARACTERS)
         try:
             resolved = _resolve_book_href(self.current_path, href, self.base_url)
             if resolved is None:
-                external = _split_epub_url(urllib.parse.urljoin(self.base_url, href))
+                external = _split_epub_url(urllib.parse.urljoin(self.base_url, _trim_url(href)))
                 # A network-path link needs an explicit scheme in the MOBI;
                 # otherwise a reader could inherit its local file scheme.
                 if not external.scheme and external.netloc:
@@ -2878,6 +2916,7 @@ class MinimalHtmlSanitizer:
             self.styles = _CssStyles(body, [])
         if not _prune_hidden_body(body, self.styles):
             return ""
+        self._fragment_targets = _fragment_targets(body) if self.fragment_anchors else {}
         _normalize_drop_caps(body, self.styles)
         self.list_layout = self._ordered_list_layout(body)
         self._emit(body)
@@ -2901,7 +2940,7 @@ class MinimalHtmlSanitizer:
         attrs = elem.attrib
         style = self.styles.styles.get(elem, {})
         if tag != "body" and ("id" in attrs or "name" in attrs):
-            self._inject_named_anchors(attrs.items(), in_link)
+            self._inject_named_anchors(elem, in_link)
         if tag == "table":
             flatten_table = flatten_table or any(
                 (child is not elem and child.tag == "table")
@@ -2990,6 +3029,21 @@ class MinimalHtmlSanitizer:
                 self.fed.append("\n")
 
 
+def _sync_directory(directory: Path) -> None:
+    """Persist the rename where the destination filesystem supports it."""
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        # The replacement has already succeeded. Some USB filesystems reject directory sync.
+        return
+
+
 @contextmanager
 def _atomic_output(output_file: Union[str, Path], *, protected_input: Optional[Path] = None) -> Iterator[BinaryIO]:
     """Close a complete temporary file before replacing the destination."""
@@ -3018,10 +3072,12 @@ def _atomic_output(output_file: Union[str, Path], *, protected_input: Optional[P
             temporary_path = Path(f.name)
             yield f
             f.flush()
-        if output_mode is not None:
-            os.chmod(temporary_path, output_mode)
+            if output_mode is not None:
+                os.chmod(temporary_path, output_mode)
+            os.fsync(f.fileno())
         os.replace(temporary_path, output_path)
         temporary_path = None
+        _sync_directory(output_path.parent)
     finally:
         if temporary_path is not None:
             try:
@@ -3120,7 +3176,8 @@ class MobiWriter:
     def _build_text_layout(self) -> TextLayout:
         # The MOBI header declares the encoding. An HTML charset declaration
         # becomes stale when browser readers reserialize the decoded DOM as UTF-8.
-        prefix_bytes = b"<html><head></head><body>"
+        head_open = b"<html><head>"
+        body_open = b"</head><body>"
         if len(self.epub.html_content) > MAX_OUTPUT_HTML_BYTES:
             raise _ResourceLimitError("Generated HTML too large")
         body_bytes = _encode_mobi_text(self.epub.html_content)
@@ -3137,7 +3194,7 @@ class MobiWriter:
         toc_bytes = b""
         toc_separator = b""
         toc_entry_positions: tuple[int, ...] = ()
-        body_start = len(prefix_bytes)
+        body_start = len(head_open) + len(body_open)
         if len(self.epub.toc_entries) >= 2:
             # Fixed-width guide digits keep the body offset independent of
             # the TOC's destination at the end of the book.
@@ -3164,7 +3221,7 @@ class MobiWriter:
             else:
                 reading_start_offset = body_start + position
         return TextLayout(
-            text_bytes=prefix_bytes + guide_bytes + body_bytes + toc_separator + toc_bytes + b"</body></html>",
+            text_bytes=head_open + guide_bytes + body_open + body_bytes + toc_separator + toc_bytes + b"</body></html>",
             toc_entry_positions=toc_entry_positions,
             body_end=body_start + len(body_bytes),
             reading_start_offset=reading_start_offset,
@@ -3768,10 +3825,13 @@ def deploy_to_kindle(source_file: str, *, input_epub: Optional[Path] = None) -> 
         docs = os.path.join(path, "documents")
         if not os.path.isdir(docs):
             continue
-        if "Kindle" not in os.path.basename(path) and not os.path.exists(os.path.join(path, "system")):
+        mount = os.path.realpath(path)
+        # Windows exposes drive roots, so identify those by directory layout.
+        named_kindle = sys.platform != "win32" and os.path.basename(mount).casefold() == "kindle"
+        if not named_kindle and not os.path.isdir(os.path.join(mount, "system")):
             continue
         # Discovery may visit the same mount more than once or through an alias.
-        matches.setdefault(os.path.normcase(os.path.realpath(path)), path)
+        matches.setdefault(os.path.normcase(mount), path)
 
     if not matches:
         logger.warning("No Kindle detected.")
